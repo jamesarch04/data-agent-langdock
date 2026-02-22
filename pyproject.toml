@@ -1,0 +1,23 @@
+[project]
+name = "data-agent-langdock"
+version = "0.1.0"
+description = "LangGraph ReAct agent for BigQuery data analysis"
+requires-python = ">=3.10"
+dependencies = [
+    "langgraph",
+    "langchain-anthropic",
+    "langchain-core",
+    "google-cloud-bigquery",
+    "db-dtypes",
+    "plotly",
+    "pandas",
+    "python-dotenv",
+    "tabulate",
+    "fastapi",
+    "uvicorn[standard]",
+    "pyngrok",
+]
+
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
