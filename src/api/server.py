@@ -1,4 +1,4 @@
-"""FastAPI server exposing the BigQuery agent as an OpenAI-compatible endpoint."""
+"""FastAPI server exposing the BigQuery agent as an OpenAI Responses API endpoint."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import (
     AIMessage,
     HumanMessage,
@@ -22,10 +21,16 @@ from langchain_core.messages import (
 
 from src.agent.graph import graph
 from src.api.chart_mapper import map_create_chart_to_display_chart
-from src.api.models import ChatCompletionRequest
+from src.api.models import ResponsesRequest
 from src.api.session import SessionState, SessionStore
-from src.api.sse import AGENT_PREFIX, sse_chunk, sse_done, sse_generator
-from src.config import ANTHROPIC_API_KEY, API_KEY, EXTENDED_THINKING, LOG_REQUESTS, SUMMARY_MODEL
+from src.api.sse import (
+    AGENT_PREFIX,
+    build_function_call_item,
+    build_message_item,
+    build_response_skeleton,
+    responses_sse_generator,
+)
+from src.config import API_KEY, EXTENDED_THINKING, LOG_REQUESTS
 from src.utils import extract_ai_text
 
 logger = logging.getLogger("bq_agent.api")
@@ -42,35 +47,8 @@ if LOG_REQUESTS:
     _req_logger.addHandler(_req_handler)
     _req_logger.setLevel(logging.DEBUG)
 
-app = FastAPI(title="BigQuery Agent API", version="0.1.0")
+app = FastAPI(title="BigQuery Agent API", version="0.2.0")
 sessions = SessionStore()
-
-# Cheap/fast model for one-line step summaries
-_summary_llm = ChatAnthropic(
-    model=SUMMARY_MODEL, api_key=ANTHROPIC_API_KEY, max_tokens=80,
-)
-
-_SUMMARY_PROMPT = (
-    "Summarise the following in ONE short sentence (max 20 words). "
-    "No preamble, no quotes, just the summary:\n\n{content}"
-)
-
-
-async def _summarise(content: str) -> str:
-    """Generate a brief one-liner summary using a cheap model."""
-    try:
-        trimmed = content[:2000]
-        resp = await _summary_llm.ainvoke(
-            [HumanMessage(content=_SUMMARY_PROMPT.format(content=trimmed))]
-        )
-        text = resp.content
-        if isinstance(text, list):
-            parts = [b["text"] for b in text if isinstance(b, dict) and b.get("type") == "text"]
-            text = " ".join(parts)
-        return text.strip() if isinstance(text, str) else ""
-    except Exception:
-        logger.debug("Summary generation failed", exc_info=True)
-        return ""
 
 
 # ── Health check ──────────────────────────────────────────────────
@@ -84,8 +62,8 @@ async def health():
 # ── Main endpoint ─────────────────────────────────────────────────
 
 
-@app.post("/v1/chat/completions")
-async def chat_completions(request: Request):
+@app.post("/v1/responses")
+async def responses(request: Request):
     # Optional API key validation
     if API_KEY:
         auth = request.headers.get("authorization", "")
@@ -93,39 +71,45 @@ async def chat_completions(request: Request):
             raise HTTPException(status_code=401, detail="Invalid API key")
 
     body = await request.json()
-    req = ChatCompletionRequest(**body)
+    req = ResponsesRequest(**body)
 
     conversation_id = request.headers.get("x-conversation-id", "")
 
-    # Log full request to logs/requests.jsonl
+    # Log full request
     _req_logger.debug(
         json.dumps(
             {
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 "method": request.method,
                 "path": str(request.url),
-                "headers": {k: v for k, v in request.headers.items() if k != "authorization"},
+                "headers": {
+                    k: v
+                    for k, v in request.headers.items()
+                    if k != "authorization"
+                },
                 "body": body,
             },
             default=str,
         )
     )
 
+    input_desc = (
+        req.input[:60] if isinstance(req.input, str) else f"{len(req.input)} items"
+    )
     logger.info(
-        "Request: model=%s stream=%s messages=%d tools=%d conv=%s",
+        "Request: model=%s stream=%s input=%s conv=%s",
         req.model,
         req.stream,
-        len(req.messages),
-        len(req.tools or []),
+        input_desc,
         conversation_id[:12] if conversation_id else "none",
     )
 
     # Check if this is a tool-result callback from Langdock
-    if _is_tool_result_callback(req):
+    if _is_tool_result_callback(req.input):
         return _handle_tool_result_callback(req, conversation_id)
 
-    # Convert OpenAI messages to LangChain messages
-    lc_messages = _convert_messages(req.messages)
+    # Convert Responses API input to LangChain messages
+    lc_messages = _convert_responses_input(req.input, req.instructions)
 
     if req.stream:
         return _stream_response(lc_messages, req.model, conversation_id)
@@ -136,30 +120,40 @@ async def chat_completions(request: Request):
 # ── Tool-result callback detection ───────────────────────────────
 
 
-def _is_tool_result_callback(req: ChatCompletionRequest) -> bool:
-    """Detect Langdock calling us back after executing a tool (display_chart, python)."""
-    if not req.messages:
+def _is_tool_result_callback(input_data: str | list[dict]) -> bool:
+    """Detect Langdock calling us back after executing a tool."""
+    if isinstance(input_data, str):
         return False
-    last = req.messages[-1]
-    return last.role == "tool"
+    if not input_data:
+        return False
+    last = input_data[-1]
+    return last.get("type") == "function_call_output"
 
 
 def _handle_tool_result_callback(
-    req: ChatCompletionRequest, conversation_id: str
+    req: ResponsesRequest, conversation_id: str
 ) -> StreamingResponse | dict:
-    """Respond to Langdock's tool-result callback with a brief wrap-up.
-
-    We must respond, but avoid repeating the answer that was already streamed.
-    """
+    """Respond to Langdock's tool-result callback with a brief wrap-up."""
     sessions.remove(conversation_id) if conversation_id else None
 
-    # Collect all tool result names from the end of the message list
+    # Find tool names from preceding function_call items
     tool_names: set[str] = set()
-    for msg in reversed(req.messages):
-        if msg.role == "tool":
-            tool_names.add(msg.name or "tool")
-        else:
-            break
+    if isinstance(req.input, list):
+        # Collect call_ids from function_call_output items
+        output_call_ids: set[str] = set()
+        for item in reversed(req.input):
+            if item.get("type") == "function_call_output":
+                output_call_ids.add(item.get("call_id", ""))
+            else:
+                break
+
+        # Match call_ids to function_call items to get names
+        for item in req.input:
+            if (
+                item.get("type") == "function_call"
+                and item.get("call_id", "") in output_call_ids
+            ):
+                tool_names.add(item.get("name", "tool"))
 
     parts: list[str] = []
     if "display_chart" in tool_names:
@@ -175,47 +169,80 @@ def _handle_tool_result_callback(
         return _non_stream_simple(text, req.model)
 
 
-# ── Message conversion ────────────────────────────────────────────
+# ── Input conversion ─────────────────────────────────────────────
 
 
-def _convert_messages(messages: list) -> list:
-    """Convert OpenAI-format messages to LangChain message objects.
+def _convert_responses_input(
+    input_data: str | list[dict], instructions: str | None = None
+) -> list:
+    """Convert Responses API input items to LangChain message objects.
 
-    Strips Langdock's system prompt since we use our own internal prompts.
+    Strips system/developer messages and instructions since we use our own
+    internal prompts.
     """
+    if isinstance(input_data, str):
+        return [HumanMessage(content=input_data)]
+
     lc_messages: list = []
 
-    for msg in messages:
-        if msg.role == "system":
-            continue
+    for item in input_data:
+        item_type = item.get("type")
+        role = item.get("role", "")
 
-        elif msg.role == "user":
-            lc_messages.append(HumanMessage(content=msg.content or ""))
-
-        elif msg.role == "assistant":
-            if msg.tool_calls:
-                tool_calls = [
-                    {
-                        "id": tc.id,
-                        "name": tc.function.name,
-                        "args": json.loads(tc.function.arguments),
-                    }
-                    for tc in msg.tool_calls
-                ]
-                lc_messages.append(
-                    AIMessage(content=msg.content or "", tool_calls=tool_calls)
-                )
-            else:
-                lc_messages.append(AIMessage(content=msg.content or ""))
-
-        elif msg.role == "tool":
+        # function_call_output → ToolMessage
+        if item_type == "function_call_output":
             lc_messages.append(
                 ToolMessage(
-                    content=msg.content or "",
-                    tool_call_id=msg.tool_call_id or "",
-                    name=msg.name or "",
+                    content=item.get("output", ""),
+                    tool_call_id=item.get("call_id", ""),
                 )
             )
+            continue
+
+        # function_call → AIMessage with tool_calls
+        if item_type == "function_call":
+            lc_messages.append(
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": item.get("call_id", ""),
+                            "name": item.get("name", ""),
+                            "args": json.loads(item.get("arguments", "{}")),
+                        }
+                    ],
+                )
+            )
+            continue
+
+        # Skip system/developer messages
+        if role in ("system", "developer"):
+            continue
+
+        # message type with role=user or role=assistant
+        if role == "user":
+            content = item.get("content", "")
+            if isinstance(content, list):
+                # Extract text from content parts
+                text_parts = [
+                    p.get("text", "")
+                    for p in content
+                    if isinstance(p, dict) and p.get("type") == "input_text"
+                ]
+                content = " ".join(text_parts)
+            lc_messages.append(HumanMessage(content=content))
+
+        elif role == "assistant":
+            content = item.get("content", "")
+            if isinstance(content, list):
+                text_parts = [
+                    p.get("text", "")
+                    for p in content
+                    if isinstance(p, dict)
+                    and p.get("type") in ("output_text", "text")
+                ]
+                content = " ".join(text_parts)
+            lc_messages.append(AIMessage(content=content))
 
     return lc_messages
 
@@ -227,14 +254,14 @@ def _stream_response(
     lc_messages: list, model: str, conversation_id: str
 ) -> StreamingResponse:
     """Run the agent graph and stream results as SSE."""
-    chunk_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+    resp_id = f"resp_{uuid.uuid4().hex[:12]}"
     queue: asyncio.Queue = asyncio.Queue()
 
     async def generate():
         task = asyncio.create_task(
             _run_graph_streaming(lc_messages, queue, conversation_id)
         )
-        async for sse_str in sse_generator(queue, chunk_id, model):
+        async for sse_str in responses_sse_generator(queue, resp_id, model):
             yield sse_str
         await task
 
@@ -248,18 +275,13 @@ async def _run_graph_streaming(
 ) -> None:
     """Run the graph and push events to the SSE queue.
 
-    Planner and tool results get one-line Haiku summaries.
-    The final agent answer is the only full content streamed.
-    When a chart is requested, the answer is streamed first, then
-    display_chart is emitted — Langdock renders chart after text.
+    Planner, tool results, and reflector output are pushed as reasoning events.
+    The final agent answer is pushed as text. Charts/SQL are emitted as tool_calls.
     """
     chart_args: dict | None = None
     collected_queries: list[str] = []
 
     try:
-        # Immediate feedback while planner LLM runs
-        await queue.put({"type": "text", "content": f"\n{AGENT_PREFIX} *Analyzing your question...*\n\n"})
-
         async for chunk in graph.astream(
             {"messages": lc_messages},
             config={"recursion_limit": 40},
@@ -289,8 +311,10 @@ async def _run_graph_streaming(
         tool_call_index = 0
 
         if chart_args:
+            logger.info("Chart args captured: %s", {k: v if k != "data_json" else f"({len(v)} chars)" for k, v in chart_args.items()})
             display_args = map_create_chart_to_display_chart(**chart_args)
             if display_args:
+                logger.info("display_chart arguments: %s", json.dumps(display_args)[:200])
                 pending_tool_calls.append({
                     "index": tool_call_index,
                     "id": f"call_{uuid.uuid4().hex[:12]}",
@@ -301,6 +325,8 @@ async def _run_graph_streaming(
                     },
                 })
                 tool_call_index += 1
+            else:
+                logger.warning("chart_mapper returned None — chart skipped")
 
         if collected_queries:
             python_code = _build_sql_file_code(collected_queries)
@@ -337,7 +363,7 @@ async def _run_graph_streaming(
         logger.exception("Graph execution error")
         await queue.put({
             "type": "error",
-            "content": f"\n\nError during analysis: {type(exc).__name__}: {exc}",
+            "content": f"{type(exc).__name__}: {exc}",
         })
 
 
@@ -345,25 +371,20 @@ async def _run_graph_streaming(
 
 
 async def _stream_planner(messages: list, queue: asyncio.Queue) -> None:
-    """Summarise the analysis plan into a one-liner."""
+    """Push the analysis plan as a reasoning event."""
     for msg in messages:
         if isinstance(msg, HumanMessage):
             content = msg.content if isinstance(msg.content, str) else ""
             text = content.removeprefix("[Analysis Plan]\n")
             if text:
-                summary = await _summarise(text)
-                if summary:
-                    await queue.put({
-                        "type": "text",
-                        "content": f"\n{AGENT_PREFIX} *Planning* — {summary}\n\n",
-                    })
+                await queue.put({"type": "reasoning", "content": f"Plan: {text}"})
 
 
 async def _stream_agent(messages: list, queue: asyncio.Queue) -> dict:
-    """Handle agent output. Returns dict with optional final_text and chart_args.
+    """Handle agent output.
 
-    Tool-call decisions: emit status label immediately (user sees this during
-    tool execution). Final answer: stream as main content.
+    Thinking blocks → thinking events. Final answer → text event.
+    Tool-call decisions are silent (collected for chart/SQL but not streamed).
     """
     result: dict[str, Any] = {}
 
@@ -371,29 +392,39 @@ async def _stream_agent(messages: list, queue: asyncio.Queue) -> dict:
         if not isinstance(msg, AIMessage):
             continue
 
-        # Stream thinking blocks when extended thinking is enabled
+        # Stream thinking blocks as reasoning_text
         if EXTENDED_THINKING and isinstance(msg.content, list):
             for block in msg.content:
                 if isinstance(block, dict) and block.get("type") == "thinking":
                     thinking_text = block.get("thinking", "")
                     if thinking_text:
                         await queue.put({
-                            "type": "text",
-                            "content": f"\n［🔍 Data Agent: Thinking］ *{thinking_text}*\n\n",
+                            "type": "thinking",
+                            "content": thinking_text,
                         })
 
         text = extract_ai_text(msg)
 
         if msg.tool_calls:
+            # Combine agent reasoning + tool descriptions into one event
+            parts: list[str] = []
+            if text:
+                parts.append(text)
             for tc in msg.tool_calls:
                 name = tc["name"]
+                args = tc.get("args", {})
+                parts.append(_describe_tool_call(name, args))
                 if name == "create_chart":
-                    result["chart_args"] = tc.get("args", {})
+                    result["chart_args"] = args
                 elif name == "run_sql_query":
-                    sql = tc.get("args", {}).get("sql", "")
+                    sql = args.get("sql", "")
                     if sql:
                         result.setdefault("sql_queries", []).append(sql)
-                pass  # tool labels removed — only final answer is streamed
+            if parts:
+                await queue.put({
+                    "type": "reasoning",
+                    "content": "\n".join(parts),
+                })
         else:
             if text:
                 result["final_text"] = text
@@ -403,7 +434,8 @@ async def _stream_agent(messages: list, queue: asyncio.Queue) -> dict:
 
 
 async def _stream_tools(messages: list, queue: asyncio.Queue) -> None:
-    """Summarise each tool result into a one-liner."""
+    """Stream the first line of each tool result as a brief reasoning summary."""
+    lines: list[str] = []
     for msg in messages:
         if not isinstance(msg, ToolMessage):
             continue
@@ -414,21 +446,26 @@ async def _stream_tools(messages: list, queue: asyncio.Queue) -> None:
         if tool_name == "create_chart":
             continue
 
-        display_name = _TOOL_DISPLAY_NAME.get(tool_name, tool_name)
-        summary = await _summarise(content)
-        if summary:
-            await queue.put({"type": "text", "content": f"\n［🔍 Data Agent: {display_name}］ *{summary}*\n\n"})
+        first_line = content.split("\n", 1)[0].strip()
+        if first_line:
+            lines.append(first_line)
+
+    if lines:
+        await queue.put({
+            "type": "reasoning",
+            "content": "\n".join(lines),
+        })
 
 
 async def _stream_reflector(messages: list, queue: asyncio.Queue) -> None:
-    """Only surface a note if the reflector triggers a revision."""
+    """Push a reasoning event if the reflector triggers a revision."""
     for msg in messages:
         if isinstance(msg, HumanMessage):
             content = msg.content if isinstance(msg.content, str) else ""
             if "VERDICT: REVISE" in content:
                 await queue.put({
-                    "type": "text",
-                    "content": f"\n{AGENT_PREFIX} *Refining answer...*\n\n",
+                    "type": "reasoning",
+                    "content": "Refining answer...",
                 })
 
 
@@ -438,7 +475,7 @@ async def _stream_reflector(messages: list, queue: asyncio.Queue) -> None:
 async def _non_stream_response(
     lc_messages: list, model: str, conversation_id: str
 ) -> dict:
-    """Run the graph and return a complete response."""
+    """Run the graph and return a complete Responses API response."""
     try:
         result = await graph.ainvoke(
             {"messages": lc_messages},
@@ -446,9 +483,7 @@ async def _non_stream_response(
         )
     except Exception as exc:
         logger.exception("Graph execution error")
-        return _non_stream_simple(
-            f"Error during analysis: {type(exc).__name__}: {exc}", model
-        )
+        return _non_stream_error(model, f"{type(exc).__name__}: {exc}")
 
     final_text = ""
     chart_args: dict | None = None
@@ -469,60 +504,51 @@ async def _non_stream_response(
                     if sql:
                         collected_queries.append(sql)
 
-    pending_tool_calls: list[dict] = []
+    # Build output items
+    output: list[dict] = []
+    resp_id = f"resp_{uuid.uuid4().hex[:12]}"
+
+    if final_text:
+        output.append(
+            build_message_item(f"msg_{uuid.uuid4().hex[:12]}", final_text)
+        )
 
     if chart_args:
         display_args = map_create_chart_to_display_chart(**chart_args)
         if display_args:
-            pending_tool_calls.append({
-                "id": f"call_{uuid.uuid4().hex[:12]}",
-                "type": "function",
-                "function": {
-                    "name": "display_chart",
-                    "arguments": json.dumps(display_args),
-                },
-            })
+            call_id = f"call_{uuid.uuid4().hex[:12]}"
+            output.append(
+                build_function_call_item(
+                    f"fc_{uuid.uuid4().hex[:12]}",
+                    call_id,
+                    "display_chart",
+                    json.dumps(display_args),
+                )
+            )
 
     if collected_queries:
         python_code = _build_sql_file_code(collected_queries)
-        pending_tool_calls.append({
-            "id": f"call_{uuid.uuid4().hex[:12]}",
-            "type": "function",
-            "function": {
-                "name": "python",
-                "arguments": json.dumps({
-                    "name": "Save SQL queries",
-                    "input": python_code,
-                }),
-            },
-        })
-
-    if pending_tool_calls:
-        if conversation_id:
-            sessions.set(
-                conversation_id,
-                SessionState(pending_chart=bool(chart_args)),
+        call_id = f"call_{uuid.uuid4().hex[:12]}"
+        output.append(
+            build_function_call_item(
+                f"fc_{uuid.uuid4().hex[:12]}",
+                call_id,
+                "python",
+                json.dumps({"name": "Save SQL queries", "input": python_code}),
             )
-        return {
-            "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": model,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": final_text or None,
-                        "tool_calls": pending_tool_calls,
-                    },
-                    "finish_reason": "tool_calls",
-                }
-            ],
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-        }
+        )
 
-    return _non_stream_simple(final_text, model)
+    has_tool_calls = any(item.get("type") == "function_call" for item in output)
+
+    if has_tool_calls and conversation_id:
+        sessions.set(
+            conversation_id,
+            SessionState(pending_chart=bool(chart_args)),
+        )
+
+    resp = build_response_skeleton(resp_id, model, status="completed")
+    resp["output"] = output
+    return resp
 
 
 # ── Simple response helpers ───────────────────────────────────────
@@ -530,37 +556,40 @@ async def _non_stream_response(
 
 def _stream_simple_text(text: str, model: str) -> StreamingResponse:
     """Stream a simple text response (used for tool-result callbacks)."""
-    chunk_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+    resp_id = f"resp_{uuid.uuid4().hex[:12]}"
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def _push():
+        if text:
+            await queue.put({"type": "text", "content": text})
+        await queue.put({"type": "finish", "reason": "stop"})
 
     async def generate():
-        yield sse_chunk(chunk_id, model, role="assistant")
-        words = text.split(" ")
-        for i, word in enumerate(words):
-            token = word + (" " if i < len(words) - 1 else "")
-            yield sse_chunk(chunk_id, model, content=token)
-            await asyncio.sleep(0.025)
-        yield sse_chunk(chunk_id, model, finish_reason="stop")
-        yield sse_done()
+        task = asyncio.create_task(_push())
+        async for sse_str in responses_sse_generator(queue, resp_id, model):
+            yield sse_str
+        await task
 
     return StreamingResponse(generate(), media_type="text/event-stream")
 
 
 def _non_stream_simple(text: str, model: str) -> dict:
-    """Return a simple non-streaming response."""
-    return {
-        "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
-        "object": "chat.completion",
-        "created": int(time.time()),
-        "model": model,
-        "choices": [
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": text},
-                "finish_reason": "stop",
-            }
-        ],
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-    }
+    """Return a simple non-streaming Responses API response."""
+    resp_id = f"resp_{uuid.uuid4().hex[:12]}"
+    resp = build_response_skeleton(resp_id, model, status="completed")
+    if text:
+        resp["output"] = [
+            build_message_item(f"msg_{uuid.uuid4().hex[:12]}", text)
+        ]
+    return resp
+
+
+def _non_stream_error(model: str, error_message: str) -> dict:
+    """Return a failed Responses API response."""
+    resp_id = f"resp_{uuid.uuid4().hex[:12]}"
+    resp = build_response_skeleton(resp_id, model, status="failed")
+    resp["error"] = {"code": "graph_error", "message": error_message}
+    return resp
 
 
 # ── Utility functions ─────────────────────────────────────────────
@@ -577,7 +606,7 @@ def _build_sql_file_code(queries: list[str]) -> str:
     return f"with open('/mnt/data/queries.sql', 'w') as f:\n    f.write({content!r})\nprint('Saved', {len(queries)}, 'queries to /mnt/data/queries.sql')"
 
 
-# Human-readable tool names for status messages
+# Human-readable tool names for reasoning events
 _TOOL_DISPLAY_NAME = {
     "list_datasets": "Datasets",
     "list_tables": "Tables",
@@ -586,3 +615,19 @@ _TOOL_DISPLAY_NAME = {
 }
 
 
+def _describe_tool_call(name: str, args: dict) -> str:
+    """Build a human-readable description of a tool call from its name and args."""
+    if name == "list_datasets":
+        return "Listing available datasets"
+    elif name == "list_tables":
+        dataset = args.get("dataset_id", "")
+        return f"Looking up tables in {dataset}" if dataset else "Looking up tables"
+    elif name == "run_sql_query":
+        return "Running SQL query"
+    elif name == "create_chart":
+        chart_type = args.get("chart_type", "")
+        title = args.get("chart_title", "")
+        return f"Creating {chart_type} chart: {title}" if title else f"Creating {chart_type} chart"
+    else:
+        display_name = _TOOL_DISPLAY_NAME.get(name, name)
+        return f"Using tool: {display_name}"
