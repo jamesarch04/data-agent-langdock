@@ -76,7 +76,7 @@ python api_main.py              # local only
 python api_main.py --ngrok      # with ngrok tunnel for Langdock
 ```
 
-The API exposes an OpenAI-compatible `/v1/chat/completions` endpoint with SSE streaming. Register in Langdock with SDK: OpenAI, Base URL: `<your-url>/v1`, Model ID: `bigquery-agent`.
+The API exposes an OpenAI Responses API endpoint (`/v1/responses`) with SSE streaming. Register in Langdock with SDK: OpenAI, API Type: Responses API, Base URL: `<your-url>/v1`, Model ID: `bigquery-agent`.
 
 Set `API_KEY` in `.env` to require Bearer token authentication.
 
@@ -93,9 +93,9 @@ Set `API_KEY` in `.env` to require Bearer token authentication.
     │   ├── state.py       # AgentState dataclass
     │   └── tools.py       # BigQuery tool definitions
     └── api/
-        ├── server.py      # FastAPI endpoint (OpenAI-compatible)
+        ├── server.py      # FastAPI endpoint (OpenAI Responses API)
         ├── models.py      # Pydantic request/response schemas
-        ├── sse.py         # Server-Sent Events streaming
+        ├── sse.py         # Responses API SSE event builders + streaming
         ├── session.py     # Session state for tool callbacks
         └── chart_mapper.py # Converts charts to Langdock format
 ```

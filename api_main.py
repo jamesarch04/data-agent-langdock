@@ -42,6 +42,7 @@ def main():
             print(f"\nRegister in Langdock:")
             print(f"  - SDK: OpenAI")
             print(f"  - Base URL: {public_url}/v1")
+            print(f"  - API Type: Responses API")
             print(f"  - Model ID: bigquery-agent")
             print(f"  - Context Size: 128000")
             print("=" * 60 + "\n")
@@ -50,7 +51,7 @@ def main():
             return
     else:
         print(f"\nStarting BigQuery Agent API on {API_HOST}:{API_PORT}")
-        print(f"  Endpoint: http://{API_HOST}:{API_PORT}/v1/chat/completions")
+        print(f"  Endpoint: http://{API_HOST}:{API_PORT}/v1/responses")
         print(f"  Health:   http://{API_HOST}:{API_PORT}/health\n")
 
     uvicorn.run(

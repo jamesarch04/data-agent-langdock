@@ -47,14 +47,19 @@ def map_create_chart_to_display_chart(
     if not isinstance(rows, list) or not rows:
         return None
 
-    # Remap columns: x_column → "x", y_column stays as named
+    # Remap columns: x_column → "x" (string), y_column → "y"
     display_data = []
     for row in rows:
-        entry = {"x": row.get(x_column, "")}
+        entry = {"x": str(row.get(x_column, ""))}
         y_val = row.get(y_column)
         if y_val is not None:
-            entry[y_column] = y_val
+            entry["y"] = y_val
         display_data.append(entry)
+
+    logger.info(
+        "display_chart args: title=%s type=%s data_points=%d",
+        chart_title, display_type, len(display_data),
+    )
 
     return {
         "title": chart_title,
